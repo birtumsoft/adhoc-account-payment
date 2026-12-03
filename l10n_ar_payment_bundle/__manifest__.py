@@ -2,7 +2,7 @@
 # License AGPL-3.0 or later (http://www.gnu.org/licenses/agpl).
 {
     "name": "Argentinean Payment bundle",
-    "version": "19.0.1.14.0",
+    "version": "19.0.1.14.1",
     "category": "Payment",
     "website": "www.adhoc.com.ar",
     "author": "ADHOC SA",
@@ -14,6 +14,7 @@
         "bin": [],
     },
     "depends": [
+        "b_account_payment_bundle_registry",
         "account_payment_pro",
         "l10n_ar_tax",
         "account_payment_pro_receiptbook",
