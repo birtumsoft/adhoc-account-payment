@@ -4,15 +4,16 @@
     <!-- Inject payment_bundles + payment_bundle into the base receipt loop and route
          the document template via _get_name_receipt_report so localizations can swap it. -->
     <template id="report_payment_receipt_inject_bundles" inherit_id="account.report_payment_receipt">
-        <t t-foreach="docs" position="before">
+        <xpath expr="//t[@t-foreach='docs']" position="before">
             <t t-set="payment_bundles" t-value="docs._get_payment_bundles()"/>
-        </t>
-        <t t-call="account.report_payment_receipt_document" position="attributes">
-            <attribute name="t-call">#{o._get_name_receipt_report('account.report_payment_receipt_document')}</attribute>
-        </t>
-        <t t-set="lang" position="after">
+        </xpath>
+        <xpath expr="//t[@t-foreach='docs']/t[@t-set='lang']" position="after">
             <t t-set="payment_bundle" t-value="o._select_bundle(payment_bundles)"/>
-        </t>
+        </xpath>
+        <!-- Match static or l10n_ar_ux dynamic t-call left in DB from pre-19 upgrades -->
+        <xpath expr="//t[@t-foreach='docs']/t[contains(@t-call, 'report_payment_receipt_document')]" position="attributes">
+            <attribute name="t-call">#{o._get_name_receipt_report('account.report_payment_receipt_document')}</attribute>
+        </xpath>
     </template>
 
     <!-- Primary payment receipt document template.
