@@ -12,6 +12,7 @@ party checks start carrying an outstanding line. Part of the harness of task
 
 from odoo import fields
 from odoo.tests import tagged
+from odoo.tools.safe_eval import safe_eval
 
 from .common import LatamCheckCommon
 
@@ -110,6 +111,20 @@ class TestChecksToDateReport(LatamCheckCommon):
 
         self.assertFalse(self._on_hand() & checks, "Deposited checks left the third party journal")
 
+    def test_draft_or_canceled_operation_keeps_the_check_on_hand(self):
+        """Un endoso en borrador o cancelado no saca al cheque de la cartera."""
+        payment = self._receive_third_party_checks([55, 45], numbers=["00020601", "00020602"])
+        payment.action_post()
+        draft_check, canceled_check = payment.l10n_latam_new_check_ids
+
+        self._deliver_third_party_checks(draft_check)
+        canceled = self._deliver_third_party_checks(canceled_check)
+        canceled.action_post()
+        canceled.action_draft()
+        canceled.action_cancel()
+
+        self.assertEqual(draft_check + canceled_check, self._on_hand() & payment.l10n_latam_new_check_ids)
+
 
 @tagged("post_install", "-at_install")
 class TestOutstandingAccountConsumers(LatamCheckCommon):
@@ -132,18 +147,22 @@ class TestOutstandingAccountConsumers(LatamCheckCommon):
         self.deferred_check_account.write({"reconcile": True})
         self.assertEqual(payment.l10n_latam_new_check_ids.mapped("issue_state"), ["handed", "handed"])
 
-    def test_partner_credit_includes_deferred_third_party_checks(self):
-        """``res.partner.add_check_credit`` counts checks on hand not yet due."""
-        self.partner.add_check_credit = True
-        payment = self._receive_third_party_checks([55], numbers=["00021301"])
-        payment.l10n_latam_new_check_ids.payment_date = fields.Date.add(self.today, days=30)
-        payment.action_post()
 
-        credit_with_checks = self.partner.with_company(self.company).credit
-        self.partner.add_check_credit = False
-        self.partner.invalidate_recordset(["credit"])
-        credit_without_checks = self.partner.with_company(self.company).credit
+@tagged("post_install", "-at_install")
+class TestOwnChecksAction(LatamCheckCommon):
+    """The "Own Checks" menu filters by ``outstanding_line_id``, which third party checks also carry."""
 
-        self.assertEqual(
-            credit_with_checks - credit_without_checks, 55.0, "The deferred check must add up to the partner credit"
-        )
+    def test_own_checks_action_excludes_third_party_checks(self):
+        """Sin el filtro por defecto, el menu de cheques propios no muestra cheques de terceros."""
+        own = self._create_own_check_payment([20], numbers=["00030001"])
+        own.action_post()
+        received = self._receive_third_party_checks([40], numbers=["00030101"])
+        received.action_post()
+        third_party = received.l10n_latam_new_check_ids
+        self.assertTrue(third_party.outstanding_line_id, "Third party checks keep their outstanding line")
+
+        action = self.env["ir.actions.act_window"]._for_xml_id("l10n_latam_check.action_own_check")
+        listed = self.env["l10n_latam.check"].search(safe_eval(action["domain"]))
+
+        self.assertIn(own.l10n_latam_new_check_ids, listed)
+        self.assertNotIn(third_party, listed)

@@ -182,6 +182,46 @@ class TestCheckOperationOrder(AccountTestInvoicingCommon):
         with self.assertRaisesRegex(ValidationError, "not the last operation"):
             receipt.action_draft()
 
+    def test_canceled_receipt_can_be_reset_to_draft(self):
+        """A canceled payment leaves its check without confirmed operations, so nothing blocks it."""
+        receipt = self._create_receipt("00000105")
+        receipt.action_cancel()
+        self.assertFalse(receipt.l10n_latam_new_check_ids._get_last_operation())
+
+        receipt.action_draft()
+
+        self.assertEqual(receipt.state, "draft")
+
+    def _deliver_and_cancel(self, check_number):
+        """OP que entrega un cheque de terceros y después se cancela: el cheque vuelve a la cartera."""
+        receipt = self._create_receipt(check_number)
+        check = receipt.l10n_latam_new_check_ids
+        delivery = self._create_draft_delivery()
+        delivery.l10n_latam_move_check_ids = [Command.set(check.ids)]
+        delivery.action_post()
+        delivery.action_draft()
+        delivery.action_cancel()
+        return receipt, delivery, check
+
+    def test_canceled_delivery_can_be_reset_to_draft(self):
+        """The receipt is still the last operation, but it is earlier than the canceled delivery."""
+        receipt, delivery, check = self._deliver_and_cancel("00000112")
+        self.assertEqual(check._get_last_operation(), receipt)
+
+        delivery.action_draft()
+
+        self.assertEqual(delivery.state, "draft")
+
+    def test_canceled_delivery_cannot_be_reset_to_draft_once_the_check_moved_again(self):
+        """A delivery confirmed after the cancellation is later in the chain, so it blocks."""
+        __, delivery, check = self._deliver_and_cancel("00000113")
+        second_delivery = self._create_draft_delivery()
+        second_delivery.l10n_latam_move_check_ids = [Command.set(check.ids)]
+        second_delivery.action_post()
+
+        with self.assertRaisesRegex(ValidationError, "not the last operation"):
+            delivery.action_draft()
+
     def test_draft_payment_has_no_operation_date(self):
         """A draft is not an operation yet, so it has no operation date until it is confirmed."""
         delivery = self._create_draft_delivery()
@@ -347,5 +387,60 @@ class TestCheckOperationOrder(AccountTestInvoicingCommon):
 
         receipt.action_post()
 
+        self.assertEqual(check._get_last_operation(), delivery)
+        self.assertFalse(check.current_journal_id)
+
+    def _register_payment(self, invoice, vals):
+        """Pay from the invoice "Pay" button, which opens the standard wizard without payment_pro."""
+        if "use_payment_pro" in self.env["res.company"]._fields:
+            self.company_data["company"].use_payment_pro = False
+        return (
+            self.env["account.payment.register"]
+            .with_context(active_model="account.move", active_ids=invoice.ids)
+            .create(vals)
+            ._create_payments()
+        )
+
+    def _register_receipt(self, check_number):
+        invoice = self.init_invoice("out_invoice", partner=self.partner_a, amounts=[100.0], post=True)
+        return self._register_payment(
+            invoice,
+            {
+                "journal_id": self.check_journal.id,
+                "payment_method_line_id": self.in_check_line.id,
+                "l10n_latam_new_check_ids": [
+                    Command.create({"name": check_number, "payment_date": fields.Date.today(), "amount": 100.0})
+                ],
+            },
+        )
+
+    def test_check_received_from_the_register_wizard_is_in_its_journal(self):
+        """The wizard creates the payment already in process, so action_post did not set its date."""
+        receipt = self._register_receipt("00000114")
+        check = receipt.l10n_latam_new_check_ids
+
+        self.assertTrue(receipt.l10n_latam_move_check_ids_operation_date)
+        self.assertEqual(check._get_last_operation(), receipt)
+        self.assertEqual(check.current_journal_id, self.check_journal)
+
+    def test_check_delivered_from_the_register_wizard_leaves_the_portfolio(self):
+        """A check handed over from the wizard goes after its receipt in the chain."""
+        receipt = self._register_receipt("00000115")
+        check = receipt.l10n_latam_new_check_ids
+        bill = self.init_invoice("in_invoice", partner=self.partner_a, amounts=[100.0], post=True)
+
+        delivery = self._register_payment(
+            bill,
+            {
+                "journal_id": self.check_journal.id,
+                "payment_method_line_id": self.out_check_line.id,
+                "l10n_latam_move_check_ids": [Command.set(check.ids)],
+            },
+        )
+
+        self.assertGreater(
+            delivery.l10n_latam_move_check_ids_operation_date,
+            receipt.l10n_latam_move_check_ids_operation_date,
+        )
         self.assertEqual(check._get_last_operation(), delivery)
         self.assertFalse(check.current_journal_id)

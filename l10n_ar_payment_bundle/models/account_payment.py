@@ -33,9 +33,12 @@ class AccountPayment(models.Model):
     payment_total = fields.Monetary(recursive=True)
     counterpart_currency_id = fields.Many2one(recursive=True)
 
-    @api.constrains("amount", "is_main_payment")
+    @api.constrains("amount", "amount_exact", "is_main_payment")
     def _check_amount_in_main_payment(self):
-        if self.filtered(lambda x: x.is_main_payment and x.amount != 0):
+        if self.filtered(
+            lambda x: x.is_main_payment
+            and (x.amount != 0 or (x.currency_id and not x.currency_id.is_zero(x.amount_exact)))
+        ):
             raise ValidationError(_("The payment bundle amount always must be Zero"))
 
     @api.constrains("company_id", "main_payment_id", "link_payment_ids")
@@ -150,6 +153,11 @@ class AccountPayment(models.Model):
             rec.to_pay_move_line_ids = rec.main_payment_id.to_pay_move_line_ids
         super(AccountPayment, self - with_main_payments)._compute_to_pay_move_lines()
 
+    @api.onchange("counterpart_currency_id")
+    def _onchange_counterpart_currency_id_filter_lines(self):
+        # Linked payments take debt and currency from the main payment: re-adding all debt would ignore its selection.
+        super(AccountPayment, self - self.filtered("main_payment_id"))._onchange_counterpart_currency_id_filter_lines()
+
     @api.depends("main_payment_id")
     def _compute_l10n_ar_withholding_line_ids(self):
         with_main_payments = self.filtered("main_payment_id")
@@ -161,6 +169,7 @@ class AccountPayment(models.Model):
     def _compute_amount(self):
         main_paments = self.filtered("is_main_payment")
         main_paments.amount = 0.0
+        main_paments.amount_exact = 0.0
         super(AccountPayment, self - main_paments)._compute_amount()
 
     @api.onchange("to_pay_move_line_ids", "is_main_payment")
@@ -170,6 +179,7 @@ class AccountPayment(models.Model):
         constraint _check_amount_in_main_payment."""
         main_payments = self.filtered("is_main_payment")
         main_payments.amount = 0
+        main_payments.amount_exact = 0
         super(AccountPayment, self - main_payments)._onchange_to_pay_lines_adjust_amount()
 
     @api.onchange("withholdings_amount")
@@ -177,7 +187,14 @@ class AccountPayment(models.Model):
         """dejamos este onchange además del compute_amount porque "le gana" en ejecución y, si cambian retenciones le asignaba un amount"""
         main_payments = self.filtered("is_main_payment")
         main_payments.amount = 0
+        main_payments.amount_exact = 0
         super(AccountPayment, self - main_payments)._onchange_withholdings()
+
+    @api.onchange("currency_id")
+    def _onchange_currency_recompute_amount(self):
+        main_payments = self.filtered("is_main_payment")
+        main_payments.previous_currency_id = main_payments.currency_id
+        super(AccountPayment, self - main_payments)._onchange_currency_recompute_amount()
 
     @api.depends("main_payment_id")
     def _compute_counterpart_rate(self):
@@ -362,6 +379,29 @@ class AccountPayment(models.Model):
         return self.filtered(
             lambda x: x.is_main_payment and not x.main_payment_id and not (x.write_off_amount or x.withholdings_amount)
         )
+
+    def _prepare_move_lines_per_type(self, write_off_line_vals=None, force_balance=None):
+        res = super()._prepare_move_lines_per_type(write_off_line_vals=write_off_line_vals, force_balance=force_balance)
+        # The main payment amount is always zero: its liquidity line would be a zero line on the bundle journal
+        # account. l10n_ar_tax already drops it when there are withholdings; do the same for write-off only.
+        liquidity_lines = res.get("liquidity_lines", [])
+        if (
+            self.is_main_payment
+            and liquidity_lines
+            and all(self.company_currency_id.is_zero(line["balance"]) for line in liquidity_lines)
+        ):
+            res["liquidity_lines"] = []
+        return res
+
+    def _seek_for_lines(self):
+        liquidity_lines, counterpart_lines, writeoff_lines = super()._seek_for_lines()
+        # Without a liquidity line, core promotes a single write-off line to liquidity. A main payment has
+        # none on purpose, so keep that line as write-off (otherwise amount_company_currency_signed takes it).
+        if self.is_main_payment:
+            promoted = liquidity_lines.filtered(lambda x: x.account_id not in self._get_valid_liquidity_accounts())
+            liquidity_lines -= promoted
+            writeoff_lines |= promoted
+        return liquidity_lines, counterpart_lines, writeoff_lines
 
     def _generate_journal_entry(self, write_off_line_vals=None, force_balance=None, line_ids=None):
         super(AccountPayment, self - self._bypass_journal_entry())._generate_journal_entry(
